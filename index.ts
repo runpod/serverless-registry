@@ -15,6 +15,7 @@ type PushCompatibilityMode = "full" | "none";
 
 export interface Env {
   REGISTRY: R2Bucket;
+  BLOB_CACHE?: string;
   ENVIRONMENT: string;
   JWT_REGISTRY_TOKENS_PUBLIC_KEY?: string;
   USERNAME?: string;

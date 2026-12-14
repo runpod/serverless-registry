@@ -398,9 +398,11 @@ v2Router.get("/:name+/blobs/:digest", async (req, env: Env, context: ExecutionCo
   const { name, digest } = req.params;
   const requested = req.headers.get("Range");
   const range = requested && SINGLE_RANGE.test(requested) ? requested : null;
-  if (range) {
+  const segmented = env.BLOB_CACHE === "segmented";
+  const cache = (segmented || env.BLOB_CACHE === "true") && /^sha256:[a-f0-9]{64}$/.test(digest);
+  if (range || cache) {
     const obj = await layerObject(env.REGISTRY, `${name}/blobs/${digest}`);
-    if (obj) return readBlob(env.REGISTRY, obj, digest, req);
+    if (obj) return readBlob(env.REGISTRY, obj, digest, req, cache ? context : undefined, segmented);
   } else {
     const res = await env.REGISTRY_CLIENT.getLayer(name, digest);
     if (!("response" in res)) {
@@ -409,6 +411,7 @@ v2Router.get("/:name+/blobs/:digest", async (req, env: Env, context: ExecutionCo
           "Accept-Ranges": "bytes",
           "Docker-Content-Digest": res.digest,
           "Content-Length": String(res.size),
+          "X-Blob-Cache": "BYPASS",
         },
       });
     }

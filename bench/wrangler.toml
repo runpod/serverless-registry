@@ -1,0 +1,8 @@
+name = "blob-cache-local"
+main = "worker.ts"
+compatibility_date = "2024-09-09"
+workers_dev = false
+
+[[r2_buckets]]
+binding = "FIXTURE"
+bucket_name = "local-blob-cache-benchmark"

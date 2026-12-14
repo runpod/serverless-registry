@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import worker, { Env } from "../index";
 import { sliceStream } from "../src/registry/blob-read";
@@ -9,16 +9,16 @@ const content = "0123456789".repeat(10);
 const digest = await getSHA256(content);
 const key = `test/blobs/${digest}`;
 
-async function read(range?: string, method = "GET") {
+async function read(range?: string, cache = false, method = "GET", auth = true) {
   const ctx = createExecutionContext();
   const headers = new Headers();
-  headers.set("Authorization", `Basic ${btoa("hello:world")}`);
+  if (auth) headers.set("Authorization", `Basic ${btoa("hello:world")}`);
   if (range) headers.set("Range", range);
   const req = new Request(`https://registry.com/v2/${key}`, { headers, method });
-  const res = await worker.fetch(req, env as Env, ctx);
+  const res = await worker.fetch(req, { ...(env as Env), BLOB_CACHE: String(cache) }, ctx);
   const data = await res.text();
   await waitOnExecutionContext(ctx);
-  return { status: res.status, headers: res.headers, data };
+  return { status: res.status, headers: res.headers, data, cache: res.headers.get("X-Blob-Cache") };
 }
 
 describe("blob downloads", () => {
@@ -64,9 +64,65 @@ describe("blob downloads", () => {
     await bucket.put(key, metadata ? "" : id, {
       customMetadata: metadata ? { "X-Serverless-Registry-Reference": id } : {},
     });
-    const head = await read(undefined, "HEAD");
+    const head = await read(undefined, false, "HEAD");
     expect(head.headers.get("Content-Length")).toBe("100");
     expect(head.headers.get("Accept-Ranges")).toBe("bytes");
     expect(await read("bytes=75-78")).toMatchObject({ status: 206, data: "5678" });
+  });
+
+  test("requires auth and a live repository binding even on a warm hit", async () => {
+    await bucket.put(key, content);
+    expect(await read(undefined, true)).toMatchObject({ data: content, cache: "MISS" });
+    expect(await read(undefined, true)).toMatchObject({ data: content, cache: "HIT" });
+    expect((await read(undefined, true, "GET", false)).status).toBe(401);
+    await bucket.delete(key);
+    expect((await read(undefined, true)).status).toBe(404);
+  });
+
+  test("streams a full layer from cached segments, including the short final segment", async () => {
+    const boundary = 32 * 1024 * 1024;
+    const bytes = new Uint8Array(boundary + 3);
+    bytes.set([1, 2, 3, 4], boundary - 1);
+    await bucket.put(key, bytes);
+    const get = vi.spyOn(bucket, "get");
+    try {
+      for (const pass of ["cold", "warm"]) {
+        const ctx = createExecutionContext();
+        const req = new Request(`https://registry.com/v2/${key}`, {
+          headers: { Authorization: `Basic ${btoa("hello:world")}` },
+        });
+        const res = await worker.fetch(req, { ...(env as Env), BLOB_CACHE: "segmented" }, ctx);
+        expect(res.status).toBe(200);
+        expect(res.headers.get("X-Blob-Cache")).toBe("SEGMENTED");
+        expect(res.headers.get("Content-Length")).toBe(String(bytes.length));
+        const body = new Uint8Array(await res.arrayBuffer());
+        expect(body.length).toBe(bytes.length);
+        expect(body.slice(-4)).toEqual(bytes.slice(-4));
+        await waitOnExecutionContext(ctx);
+        expect(get).toHaveBeenCalledTimes(pass === "cold" ? 2 : 0);
+        get.mockClear();
+      }
+    } finally {
+      get.mockRestore();
+    }
+  });
+
+  test("fetches only the exact interval and reuses equivalent but not overlapping ranges", async () => {
+    const boundary = 4 * 1024 * 1024;
+    await bucket.put(key, "a".repeat(boundary) + "bcdef");
+    const get = vi.spyOn(bucket, "get");
+    try {
+      const range = `bytes=${boundary - 2}-${boundary + 1}`;
+      expect(await read(range, true)).toMatchObject({ data: "aabc", cache: "MISS", status: 206 });
+      expect(get).toHaveBeenCalledWith(key, expect.objectContaining({ range: { offset: boundary - 2, length: 4 } }));
+      expect(await read(range, true)).toMatchObject({ data: "aabc", cache: "HIT", status: 206 });
+      expect(await read(`bytes=${boundary - 1}-`, true)).toMatchObject({ data: "abcdef", cache: "MISS" });
+      const suffix = await read("bytes=-6", true);
+      expect(suffix).toMatchObject({ data: "abcdef", cache: "HIT", status: 206 });
+      expect(suffix.headers.get("Content-Range")).toBe(`bytes ${boundary - 1}-${boundary + 4}/${boundary + 5}`);
+      expect(get).toHaveBeenCalledTimes(2);
+    } finally {
+      get.mockRestore();
+    }
   });
 });
