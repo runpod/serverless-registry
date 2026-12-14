@@ -2,6 +2,7 @@ import { Router } from "itty-router";
 import { BlobUnknownError, ManifestUnknownError } from "./v2-errors";
 import { InternalError, ServerError } from "./errors";
 import { errorString, jsonHeaders, wrap } from "./utils";
+import { layerObject, parseRange, readBlob, SINGLE_RANGE, sliceStream } from "./registry/blob-read";
 import { hexToDigest } from "./user";
 import { ManifestTagsListTooBigError } from "./v2-responses";
 import { Env } from "..";
@@ -395,25 +396,60 @@ v2Router.put("/:name+/manifests/:reference", async (req, env: Env) => {
 
 v2Router.get("/:name+/blobs/:digest", async (req, env: Env, context: ExecutionContext) => {
   const { name, digest } = req.params;
-  const res = await env.REGISTRY_CLIENT.getLayer(name, digest);
-  if (!("response" in res)) {
-    return new Response(res.stream, {
-      headers: {
-        "Docker-Content-Digest": res.digest,
-        "Content-Length": `${res.size}`,
-      },
-    });
+  const requested = req.headers.get("Range");
+  const range = requested && SINGLE_RANGE.test(requested) ? requested : null;
+  if (range) {
+    const obj = await layerObject(env.REGISTRY, `${name}/blobs/${digest}`);
+    if (obj) return readBlob(env.REGISTRY, obj, digest, req);
+  } else {
+    const res = await env.REGISTRY_CLIENT.getLayer(name, digest);
+    if (!("response" in res)) {
+      return new Response(res.stream, {
+        headers: {
+          "Accept-Ranges": "bytes",
+          "Docker-Content-Digest": res.digest,
+          "Content-Length": String(res.size),
+        },
+      });
+    }
   }
 
   let layerResponse: GetLayerResponse | null = null;
   const registriesList = registries(env);
   for (const registry of registriesList) {
     const client = new RegistryHTTPClient(env, registry);
-    const response = await client.getLayer(name, digest);
+    const response = await client.getLayer(name, digest, range);
     if ("response" in response) {
+      if (response.response.status === 416) {
+        const value = response.response.headers.get("Content-Range");
+        return new Response(null, { status: 416, headers: value ? { "Content-Range": value } : {} });
+      }
       continue;
     }
 
+    // Some upstreams ignore Range. Don't send SOCI the entire blob or store a slice as a layer.
+    if (range && !response.contentRange) {
+      const span = parseRange(range, response.size);
+      if (!response.size || !span || span === 416) {
+        await response.stream.cancel();
+        if (!response.size) return new Response(null, { status: 502 });
+        return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${response.size}` } });
+      }
+      response.contentRange = `bytes ${span.start}-${span.end}/${response.size}`;
+      response.size = span.end - span.start + 1;
+      response.stream = sliceStream(response.stream, span.start, response.size);
+    }
+    if (response.contentRange) {
+      return new Response(response.stream, {
+        status: 206,
+        headers: {
+          "Accept-Ranges": "bytes",
+          "Content-Range": response.contentRange,
+          "Docker-Content-Digest": digest,
+          ...(response.size ? { "Content-Length": String(response.size) } : {}),
+        },
+      });
+    }
     layerResponse = response;
     const [s1, s2] = layerResponse.stream.tee();
     layerResponse.stream = s1;
@@ -643,7 +679,7 @@ v2Router.put("/:name+/blobs/uploads/:uuid", async (req, env: Env) => {
 v2Router.head("/:name+/blobs/:tag", async (req, env: Env) => {
   const { name, tag } = req.params;
 
-  const res = await env.REGISTRY.head(`${name}/blobs/${tag}`);
+  const res = await layerObject(env.REGISTRY, `${name}/blobs/${tag}`);
   let layerExistsResponse: CheckLayerResponse | null = null;
   if (!res) {
     const registryList = registries(env);
@@ -663,51 +699,16 @@ v2Router.head("/:name+/blobs/:tag", async (req, env: Env) => {
     if (layerExistsResponse === null || !layerExistsResponse.exists)
       return new Response(JSON.stringify(BlobUnknownError), { status: 404 });
   } else {
-    if (res.checksums.sha256 === null) {
-      throw new ServerError("invalid checksum from R2 backend");
-    }
-
     layerExistsResponse = {
-      digest: hexToDigest(res.checksums.sha256!),
+      digest: tag.startsWith("sha256:") ? tag : hexToDigest(res.checksums.sha256!),
       size: res.size,
       exists: true,
     };
-
-    // if we're being asked by digest, keep it stable
-    if (tag.startsWith("sha256:")) {
-      layerExistsResponse.digest = tag;
-    }
-
-    // legacy compat: if the blob is a tiny reference stub, resolve size from the referenced object
-    if (res.size <= 64) {
-      const md = res.customMetadata ?? {};
-      const ref = md["X-Serverless-Registry-Reference"] ?? md["x-serverless-registry-reference"];
-      const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-      let key: string | undefined;
-      if (ref && uuidRe.test(ref.trim())) {
-        key = ref.trim();
-      } else {
-        // fallback: some older stubs just store the uuid as the blob body
-        const pointerObj = await env.REGISTRY.get(`${name}/blobs/${tag}`);
-        if (pointerObj) {
-          const buf = await pointerObj.arrayBuffer();
-          const text = new TextDecoder().decode(buf).trim();
-          if (uuidRe.test(text)) {
-            key = text;
-          }
-        }
-      }
-      if (key) {
-        const targetHead = await env.REGISTRY.head(key);
-        if (targetHead) {
-          layerExistsResponse.size = targetHead.size;
-        }
-      }
-    }
   }
 
   return new Response(null, {
     headers: {
+      "Accept-Ranges": "bytes",
       "Content-Length": layerExistsResponse.size.toString(),
       "Docker-Content-Digest": layerExistsResponse.digest,
     },

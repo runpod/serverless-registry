@@ -120,6 +120,7 @@ export type GetManifestResponse = {
 
 // returned by getLayer when it successfully retrieves a layer
 export type GetLayerResponse = {
+  contentRange?: string;
   stream: ReadableStream;
   digest: string;
   size: number;

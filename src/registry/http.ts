@@ -423,17 +423,18 @@ export class RegistryHTTPClient implements Registry {
     }
   }
 
-  async getLayer(namespace: string, digest: string): Promise<GetLayerResponse | RegistryError> {
+  async getLayer(namespace: string, digest: string, range?: string | null): Promise<GetLayerResponse | RegistryError> {
     try {
       const ctx = await this.authenticate();
       const req = ctxIntoRequest(ctx, this.url, "GET", `${namespace}/blobs/${digest}`);
+      if (range) req.headers.set("Range", range);
       let res = await fetch(req);
       if (!res.ok) {
         // This means we got a redirect, so let's try again this URL but
         // without any headers. Services like S3 reject authorization headers altogether
         // if the authentication is included in the URL.
         if (res.url !== req.url) {
-          const redirectResponse = await fetch(new Request(res.url));
+          const redirectResponse = await fetch(new Request(res.url, { headers: range ? { Range: range } : {} }));
           if (!redirectResponse.ok) {
             return {
               response: res,
@@ -452,10 +453,13 @@ export class RegistryHTTPClient implements Registry {
         throw new Error("returned body is null");
       }
 
+      const contentRange = res.headers.get("Content-Range");
+      if (res.status === 206 && !contentRange) throw new Error("Missing upstream Content-Range");
       return {
+        contentRange: res.status === 206 ? contentRange! : undefined,
         stream: res.body,
         size: +(res.headers.get("Content-Length") ?? "0"),
-        digest: res.headers.get("Digest-Content-Digest") ?? digest,
+        digest: res.headers.get("Docker-Content-Digest") ?? digest,
       };
     } catch (err) {
       console.error(`Error doing get layer with ${namespace} and ${digest}: ` + errorString(err));
