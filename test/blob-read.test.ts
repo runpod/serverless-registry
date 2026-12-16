@@ -1,7 +1,7 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import worker, { Env } from "../index";
-import { sliceStream } from "../src/registry/blob-read";
+import { readBlob, sliceStream } from "../src/registry/blob-read";
 import { getSHA256 } from "../src/user";
 
 const bucket = (env as Env).REGISTRY;
@@ -36,6 +36,27 @@ describe("blob downloads", () => {
     expect(res.headers.get("Content-Range")).toBe(`bytes ${start}-${end}/100`);
     expect(res.headers.get("Content-Length")).toBe(String(end - start + 1));
     expect(res.headers.get("Docker-Content-Digest")).toBe(digest);
+  });
+
+  test("reads a SOCI span with one ranged GET and no HEAD", async () => {
+    await bucket.put(key, content);
+    const get = vi.fn((key: string, options?: R2GetOptions) => bucket.get(key, options));
+    const head = vi.fn();
+    const res = await readBlob({ get, head } as unknown as R2Bucket, key, digest, "bytes=21-25");
+    expect(await res?.text()).toBe("12345");
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(head).not.toHaveBeenCalled();
+  });
+
+  test("resolves pointers when R2 rejects the range on the pointer itself", async () => {
+    const id = crypto.randomUUID();
+    await bucket.put(id, content);
+    await bucket.put(key, id);
+    const get = vi.fn((key: string, options?: R2GetOptions) => bucket.get(key, options));
+    get.mockRejectedValueOnce(new Error("get: The requested range is not satisfiable (10039)"));
+    const res = await readBlob({ get, head: bucket.head.bind(bucket) } as unknown as R2Bucket, key, digest, "bytes=75-78");
+    expect(await res?.text()).toBe("5678");
+    expect(res?.headers.get("Content-Range")).toBe("bytes 75-78/100");
   });
 
   test("clips a full upstream stream across read boundaries", async () => {

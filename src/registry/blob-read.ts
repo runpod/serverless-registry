@@ -46,28 +46,48 @@ export function sliceStream(input: ReadableStream<Uint8Array>, skip: number, len
 export async function layerObject(bucket: R2Bucket, key: string) {
   const obj = await bucket.head(key);
   if (!obj) return null;
+  return resolveLayer(bucket, obj);
+}
+
+async function resolveLayer(bucket: R2Bucket, obj: R2Object) {
   const reference = await getRegistryReference(bucket, obj);
   return reference ? (await bucket.head(reference)) ?? obj : obj;
 }
 
-export async function readBlob(bucket: R2Bucket, obj: R2Object, digest: string, request: Request) {
+export async function readBlob(bucket: R2Bucket, key: string, digest: string, requested: string) {
+  let result: R2ObjectBody | null = null;
+  try {
+    result = await bucket.get(key, { range: new Headers({ Range: requested }) });
+    if (!result) return null;
+  } catch (error) {
+    // R2 can reject the offset against a tiny UUID pointer, not the actual layer.
+    if (!(error instanceof Error && error.message.includes("(10039)"))) throw error;
+  }
+  const obj = result ? await resolveLayer(bucket, result) : await layerObject(bucket, key);
+  if (!obj) return null;
   const { size } = obj;
-  const range = parseRange(request.headers.get("Range"), size);
+  const range = parseRange(requested, size);
   const headers = new Headers({ "Accept-Ranges": "bytes", "Docker-Content-Digest": digest });
-  if (range === 416) {
+  if (!range || range === 416) {
+    await result?.body.cancel();
     headers.set("Content-Range", `bytes */${size}`);
     return new Response(null, { status: 416, headers });
   }
-  const length = range ? range.end - range.start + 1 : size;
+  const length = range.end - range.start + 1;
   headers.set("Content-Length", String(length));
-  if (range) headers.set("Content-Range", `bytes ${range.start}-${range.end}/${size}`);
+  headers.set("Content-Range", `bytes ${range.start}-${range.end}/${size}`);
 
-  const start = range?.start ?? 0;
-  const status = range ? 206 : 200;
-  const result = await bucket.get(obj.key, {
+  // Only reuse the stream if R2 returned exactly the requested layer bytes.
+  const actual = result?.range;
+  const matches = actual && "offset" in actual && actual.offset === range.start && actual.length === length;
+  if (result && obj === result && (matches || (!actual && length === size))) {
+    return new Response(result.body, { headers, status: 206 });
+  }
+  await result?.body.cancel();
+  const target = await bucket.get(obj.key, {
     onlyIf: { etagMatches: obj.etag },
-    range: length === size ? undefined : { offset: start, length },
+    range: length === size ? undefined : { offset: range.start, length },
   });
-  if (!result || !("body" in result)) throw new Error("Blob changed during read");
-  return new Response(result.body, { headers, status });
+  if (!target || !("body" in target)) throw new Error("Blob changed during read");
+  return new Response(target.body, { headers, status: 206 });
 }

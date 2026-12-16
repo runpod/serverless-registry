@@ -399,8 +399,8 @@ v2Router.get("/:name+/blobs/:digest", async (req, env: Env, context: ExecutionCo
   const requested = req.headers.get("Range");
   const range = requested && SINGLE_RANGE.test(requested) ? requested : null;
   if (range) {
-    const obj = await layerObject(env.REGISTRY, `${name}/blobs/${digest}`);
-    if (obj) return readBlob(env.REGISTRY, obj, digest, req);
+    const response = await readBlob(env.REGISTRY, `${name}/blobs/${digest}`, digest, range);
+    if (response) return response;
   } else {
     const res = await env.REGISTRY_CLIENT.getLayer(name, digest);
     if (!("response" in res)) {
