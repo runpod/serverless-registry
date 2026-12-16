@@ -67,6 +67,17 @@ afterEach(() => {
   global.fetch = prevFetch;
 });
 
+test("forwards blob ranges and marks upstream partial responses so they aren't stored as layers", async () => {
+  installFetch(registryHandler('Bearer realm="https://ghcr.io/token",service="ghcr.io"', call => {
+    if (new URL(call.url).pathname === "/token") return tokenResponse();
+    return new Response("cd", { status: 206, headers: { "Content-Range": "bytes 2-3/6", "Content-Length": "2" } });
+  }));
+  const result = await clientFor("https://ghcr.io/runpod").getLayer("repo", "sha256:abc", "bytes=2-3");
+  expect(calls[calls.length - 1].headers.get("Range")).toBe("bytes=2-3");
+  expect(result).toMatchObject({ contentRange: "bytes 2-3/6", size: 2 });
+  if ("stream" in result) expect(await new Response(result.stream).text()).toBe("cd");
+});
+
 describe("realm allowlist: legitimate upstreams keep authenticating", () => {
   test("realm on the configured registry host", async () => {
     installFetch(registryHandler('Bearer realm="https://ghcr.io/token",service="ghcr.io"'));
