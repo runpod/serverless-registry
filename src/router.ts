@@ -21,10 +21,20 @@ import {
 } from "./registry/registry";
 import { RegistryHTTPClient } from "./registry/http";
 import { deletionClaimIsActive } from "./registry/r2";
+import { hasCapability } from "./auth";
+import { isInternalNamespace } from "./registry/references";
+import type { SharedDirectUploadBeginResponse } from "./registry/shared-blob-store";
 
 const v2Router = Router({ base: "/v2/" });
 const TAG_REFERENCE_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
 const DIGEST_PATTERN = /^sha256:[a-f0-9]{64}$/;
+
+function invalidInternalNamespaceResponse() {
+  return new Response(JSON.stringify({ message: "repository name cannot use reserved '_' prefix" }), {
+    status: 400,
+    headers: jsonHeaders(),
+  });
+}
 
 v2Router.get("/", async (_req, _env: Env) => {
   return new Response();
@@ -43,7 +53,10 @@ v2Router.get("/_maintenance/repositories", async (req, env: Env) => {
       limit: Math.max(1, limit - repositories.size),
       cursor,
     });
-    page.delimitedPrefixes.forEach((prefix) => repositories.add(prefix.replace(/\/$/, "")));
+    page.delimitedPrefixes.forEach((prefix) => {
+      const repo = prefix.replace(/\/$/, "");
+      if (repo && !isInternalNamespace(repo)) repositories.add(repo);
+    });
     cursor = page.truncated ? page.cursor : undefined;
     pages++;
   } while (cursor && repositories.size < limit && pages < 50);
@@ -368,11 +381,11 @@ v2Router.get("/:name+/manifests/:reference", async (req, env: Env, context: Exec
 });
 
 v2Router.put("/:name+/manifests/:reference", async (req, env: Env) => {
+  const { name, reference } = req.params;
+  if (isInternalNamespace(name)) return invalidInternalNamespaceResponse();
   if (!req.headers.get("Content-Type")) {
     throw new ServerError("Content type not defined", 400);
   }
-
-  const { name, reference } = req.params;
   const [res, err] = await wrap<PutManifestResponse | RegistryError, Error>(
     env.REGISTRY_CLIENT.putManifest(name, reference, req.body!, req.headers.get("Content-Type")!),
   );
@@ -396,6 +409,7 @@ v2Router.put("/:name+/manifests/:reference", async (req, env: Env) => {
 
 v2Router.get("/:name+/blobs/:digest", async (req, env: Env, context: ExecutionContext) => {
   const { name, digest } = req.params;
+  if (isInternalNamespace(name)) return invalidInternalNamespaceResponse();
   const requested = req.headers.get("Range");
   const range = requested && SINGLE_RANGE.test(requested) ? requested : null;
   if (range) {
@@ -481,6 +495,7 @@ v2Router.get("/:name+/blobs/:digest", async (req, env: Env, context: ExecutionCo
 
 v2Router.delete("/:name+/blobs/uploads/:id", async (req, env: Env) => {
   const { name, id } = req.params;
+  if (isInternalNamespace(name)) return invalidInternalNamespaceResponse();
   const [res, err] = await wrap<true | RegistryError, Error>(env.REGISTRY_CLIENT.cancelUpload(name, id));
   if (err) {
     console.error("Error cancelling upload:", errorString(err));
@@ -497,6 +512,7 @@ v2Router.delete("/:name+/blobs/uploads/:id", async (req, env: Env) => {
 // this is the first thing that the client asks for in an upload
 v2Router.post("/:name+/blobs/uploads/", async (req, env: Env) => {
   const { name } = req.params;
+  if (isInternalNamespace(name)) return invalidInternalNamespaceResponse();
   const [uploadObject, err] = await wrap<UploadObject | RegistryError, Error>(env.REGISTRY_CLIENT.startUpload(name));
   if (err) {
     return new InternalError();
@@ -527,7 +543,8 @@ v2Router.post("/:name+/blobs/uploads/", async (req, env: Env) => {
 
 v2Router.post("/:name+/blobs/uploads/direct", async (req, env: Env) => {
   const { name } = req.params;
-  let payload: { digest?: string; size?: number } = {};
+  if (isInternalNamespace(name)) return invalidInternalNamespaceResponse();
+  let payload: { storage?: unknown; digest?: unknown; size?: unknown } = {};
   try {
     payload = await req.json();
   } catch (error) {
@@ -535,12 +552,53 @@ v2Router.post("/:name+/blobs/uploads/direct", async (req, env: Env) => {
     return new Response(JSON.stringify({ message: "invalid payload" }), { status: 400, headers: jsonHeaders() });
   }
 
-  if (!payload.digest) {
+  if (payload.storage !== undefined) {
+    if (payload.storage !== "shared-v1") {
+      return new Response(JSON.stringify({ message: "unsupported storage format" }), {
+        status: 400,
+        headers: jsonHeaders(),
+      });
+    }
+    if (env.SHARED_BLOBS_ENABLED !== "true") {
+      return new Response(JSON.stringify({ message: "shared blob uploads are not enabled" }), {
+        status: 501,
+        headers: jsonHeaders(),
+      });
+    }
+    if (!hasCapability(env.AUTH_PAYLOAD, "push")) {
+      return new Response(JSON.stringify({ message: "shared blob uploads require push capability" }), {
+        status: 403,
+        headers: jsonHeaders(),
+      });
+    }
+    if (typeof payload.digest !== "string" || typeof payload.size !== "number") {
+      return new Response(JSON.stringify({ message: "digest and numeric size required" }), {
+        status: 400,
+        headers: jsonHeaders(),
+      });
+    }
+
+    const [sharedUpload, err] = await wrap<SharedDirectUploadBeginResponse | RegistryError, Error>(
+      env.REGISTRY_CLIENT.startSharedDirectUpload(name, { digest: payload.digest, size: payload.size }),
+    );
+    if (err) {
+      return new InternalError();
+    }
+    if ("response" in sharedUpload) {
+      return sharedUpload.response;
+    }
+    return new Response(JSON.stringify(sharedUpload), { headers: jsonHeaders() });
+  }
+
+  if (typeof payload.digest !== "string" || !payload.digest) {
     return new Response(JSON.stringify({ message: "digest required" }), { status: 400, headers: jsonHeaders() });
   }
 
   const [directUpload, err] = await wrap<DirectUploadInfo | RegistryError, Error>(
-    env.REGISTRY_CLIENT.startDirectUpload(name, { digest: payload.digest, size: payload.size }),
+    env.REGISTRY_CLIENT.startDirectUpload(name, {
+      digest: payload.digest,
+      size: typeof payload.size === "number" ? payload.size : undefined,
+    }),
   );
   if (err) {
     return new InternalError();
@@ -642,6 +700,7 @@ v2Router.patch("/:name+/blobs/uploads/:uuid", async (req, env: Env) => {
 
 v2Router.put("/:name+/blobs/uploads/:uuid", async (req, env: Env) => {
   const { name, uuid } = req.params;
+  if (isInternalNamespace(name)) return invalidInternalNamespaceResponse();
   const { digest } = req.query;
 
   const url = new URL(req.url);
@@ -678,6 +737,7 @@ v2Router.put("/:name+/blobs/uploads/:uuid", async (req, env: Env) => {
 
 v2Router.head("/:name+/blobs/:tag", async (req, env: Env) => {
   const { name, tag } = req.params;
+  if (isInternalNamespace(name)) return invalidInternalNamespaceResponse();
 
   const res = await layerObject(env.REGISTRY, `${name}/blobs/${tag}`);
   let layerExistsResponse: CheckLayerResponse | null = null;

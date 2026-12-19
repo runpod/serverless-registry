@@ -12,6 +12,13 @@ export type RegistryAuthProtocolTokenPayload = {
   iat?: number;
 };
 
+export function hasCapability(
+  payload: RegistryAuthProtocolTokenPayload | null | undefined,
+  capability: RegistryTokenCapability,
+): boolean {
+  return Boolean(payload?.capabilities?.includes(capability));
+}
+
 export type AuthenticatorCheckCredentialsResponse = {
   verified: boolean;
   payload: RegistryAuthProtocolTokenPayload | null;

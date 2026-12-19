@@ -34,7 +34,17 @@ import {
 } from "./registry";
 import { DEFAULT_GC_MINIMUM_OBJECT_AGE_MS, GarbageCollectionMode, GarbageCollector } from "./garbage-collector";
 import { ManifestSchema, manifestSchema } from "../manifest";
-import { getRegistryReferenceFromMetadata, parseRegistryReference, SMALL_BLOB_POINTER_MAX_BYTES } from "./references";
+import {
+  getCasV1TargetKey,
+  getRegistryReferenceFromMetadata,
+  isCasV1Object,
+  isInternalNamespace,
+  parseRegistryReference,
+  SMALL_BLOB_POINTER_MAX_BYTES,
+} from "./references";
+import { hasCapability } from "../auth";
+import { AwsR2S3Client, r2S3ConfigFromEnv } from "./r2-s3";
+import { SharedBlobStore, SharedDirectUploadBeginResponse } from "./shared-blob-store";
 
 const DIRECT_SINGLE_PUT_LIMIT = 5 * 1024 * 1024 * 1024; // 5GiB
 const DIRECT_MIN_PART_SIZE = 5 * 1024 * 1024; // 5MiB
@@ -186,7 +196,7 @@ export async function getUploadState(
     throw new InternalError();
   }
 
-  if (!verifyHash && stateStrHash !== verifyHash) {
+  if (verifyHash !== undefined && stateStrHash !== verifyHash) {
     return new RangeError(stateStrHash, stateObject);
   }
 
@@ -328,6 +338,7 @@ async function waitForObjectHead(env: Env, key: string): Promise<R2Object | null
 
 export class R2Registry implements Registry {
   private gc: GarbageCollector;
+  private sharedBlobs: SharedBlobStore;
 
   constructor(private env: Env) {
     const configuredMinimumAge = Number(this.env.GC_MINIMUM_OBJECT_AGE_MS);
@@ -336,6 +347,9 @@ export class R2Registry implements Registry {
         ? configuredMinimumAge
         : DEFAULT_GC_MINIMUM_OBJECT_AGE_MS;
     this.gc = new GarbageCollector(this.env.REGISTRY, minimumObjectAgeMs);
+    const s3Config = r2S3ConfigFromEnv(this.env);
+    const s3Client = this.env.R2_S3_CLIENT ?? (s3Config ? new AwsR2S3Client(s3Config) : null);
+    this.sharedBlobs = new SharedBlobStore(this.env.REGISTRY, s3Client);
   }
 
   private deletionClaimKey(name: string, reference: string): string {
@@ -401,6 +415,10 @@ export class R2Registry implements Registry {
 
     const repositoriesOrder: string[] = [];
     const addObjectPath = (object: R2Object) => {
+      if (isInternalNamespace(object.key)) {
+        lastSeen = object.key;
+        return;
+      }
       if (totalRecords >= options.limit && !objectExistsInPath(object.key)) {
         return;
       }
@@ -414,6 +432,7 @@ export class R2Registry implements Registry {
       // <path>/<'blobs' | 'manifests'>/<name>
       const parts = object.key.split("/");
       const repository = parts.slice(0, parts.length - 2).join("/");
+      if (!repository || isInternalNamespace(repository)) return;
       if (parts[parts.length - 2] === "blobs") return;
 
       if (repository in repositories) return;
@@ -699,6 +718,25 @@ export class R2Registry implements Registry {
       };
     }
 
+    if (isCasV1Object(res)) {
+      const casKey = getCasV1TargetKey(res, tag);
+      if (!casKey) {
+        return { exists: false };
+      }
+      const [target, targetErr] = await wrap(this.env.REGISTRY.head(casKey));
+      if (targetErr) {
+        return wrapError("layerExists", targetErr);
+      }
+      if (!target || !isCasV1Object(target)) {
+        return { exists: false };
+      }
+      return {
+        digest: tag.startsWith("sha256:") ? tag : hexToDigest(target.checksums.sha256!),
+        size: target.size,
+        exists: true,
+      };
+    }
+
     return {
       digest: hexToDigest(res.checksums.sha256!),
       size: res.size,
@@ -715,6 +753,34 @@ export class R2Registry implements Registry {
     if (!res) {
       return {
         response: new Response(JSON.stringify(BlobUnknownError), { status: 404 }),
+      };
+    }
+
+    if (isCasV1Object(res)) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        // body cancellation is best-effort
+      }
+      const casKey = getCasV1TargetKey(res, digest);
+      if (!casKey) {
+        return {
+          response: new Response(JSON.stringify(BlobUnknownError), { status: 404 }),
+        };
+      }
+      const [target, targetErr] = await wrap(this.env.REGISTRY.get(casKey));
+      if (targetErr) {
+        return wrapError("getLayer", targetErr);
+      }
+      if (!target || !isCasV1Object(target)) {
+        return {
+          response: new Response(JSON.stringify(BlobUnknownError), { status: 404 }),
+        };
+      }
+      return {
+        stream: target.body!,
+        digest: digest.startsWith("sha256:") ? digest : hexToDigest(target.checksums.sha256!),
+        size: target.size,
       };
     }
 
@@ -927,6 +993,17 @@ export class R2Registry implements Registry {
       };
     } catch (err) {
       return wrapError("startDirectUpload", err);
+    }
+  }
+
+  async startSharedDirectUpload(
+    namespace: string,
+    opts: { digest: string; size: number },
+  ): Promise<SharedDirectUploadBeginResponse | RegistryError> {
+    try {
+      return await this.sharedBlobs.begin(namespace, opts);
+    } catch (err) {
+      return wrapError("startSharedDirectUpload", err);
     }
   }
 
@@ -1144,6 +1221,32 @@ export class R2Registry implements Registry {
   ): Promise<RegistryError | FinishedUploadObject> {
     const urlObject = new URL("https://r2-registry.com" + location);
     const stateHash = urlObject.searchParams.get("_stateHash");
+
+    const sharedSession = await this.sharedBlobs.loadSession(uploadId);
+    if (sharedSession) {
+      if (this.env.SHARED_BLOBS_ENABLED !== "true") {
+        return {
+          response: new Response(JSON.stringify({ message: "shared blob uploads are not enabled" }), {
+            status: 501,
+            headers: jsonHeaders(),
+          }),
+        };
+      }
+      if (!hasCapability(this.env.AUTH_PAYLOAD, "push")) {
+        return {
+          response: new Response(JSON.stringify({ message: "shared blob uploads require push capability" }), {
+            status: 403,
+            headers: jsonHeaders(),
+          }),
+        };
+      }
+      try {
+        return await this.sharedBlobs.finish(namespace, sharedSession, stateHash, expectedSha);
+      } catch (err) {
+        return wrapError("finishUpload.shared", err);
+      }
+    }
+
     if (stateHash === null) {
       return { response: new InternalError() };
     }
@@ -1155,7 +1258,7 @@ export class R2Registry implements Registry {
       };
     }
     if (hashedState === null || !hashedState.state) {
-      return { response: new InternalError() };
+      return { response: new Response(null, { status: 404 }) };
     }
     const state = hashedState.state;
 
@@ -1243,12 +1346,29 @@ export class R2Registry implements Registry {
   }
 
   async cancelUpload(name: string, uploadId: UploadId): Promise<true | RegistryError> {
+    const sharedSession = await this.sharedBlobs.loadSession(uploadId);
+    if (sharedSession) {
+      if (!hasCapability(this.env.AUTH_PAYLOAD, "push")) {
+        return {
+          response: new Response(JSON.stringify({ message: "shared blob uploads require push capability" }), {
+            status: 403,
+            headers: jsonHeaders(),
+          }),
+        };
+      }
+      try {
+        return await this.sharedBlobs.cancel(name, uploadId, sharedSession);
+      } catch (err) {
+        return wrapError("cancelUpload.shared", err);
+      }
+    }
+
     const hashedState = await getUploadState(name, uploadId, this.env, undefined);
     if (hashedState instanceof RangeError) {
       return { response: new InternalError() };
     }
     if (hashedState === null || !hashedState.state) {
-      return { response: new InternalError() };
+      return { response: new Response(null, { status: 404 }) };
     }
     const state = hashedState.state;
 

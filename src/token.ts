@@ -88,6 +88,10 @@ export class RegistryTokens implements Authenticator {
     return new URL(request.url).pathname.startsWith("/v2/_maintenance/");
   }
 
+  static checkIfUploadCancelPath(request: Request): boolean {
+    return /^\/v2\/.+\/blobs\/uploads\/[^/]+$/.test(new URL(request.url).pathname);
+  }
+
   async verifyToken(
     request: Request,
     token: string,
@@ -221,9 +225,17 @@ export class RegistryTokens implements Authenticator {
           return { verified: false, payload: null };
         }
         break;
-      // DELETE is a destructive operation, it requires an explicit "delete" capability
+      // DELETE is a destructive operation, it requires an explicit "delete" capability,
+      // except cancelling an in-progress upload session which also permits "push".
       case "DELETE":
-        if (!payload.capabilities.includes("delete")) {
+        if (RegistryTokens.checkIfUploadCancelPath(request)) {
+          if (!payload.capabilities.includes("delete") && !payload.capabilities.includes("push")) {
+            console.warn(
+              `verifyToken: failed jwt verification: missing "push" or "delete" capability for DELETE upload cancel in ${request.url}`,
+            );
+            return { verified: false, payload: null };
+          }
+        } else if (!payload.capabilities.includes("delete")) {
           console.warn(
             `verifyToken: failed jwt verification: missing "delete" capability for ${request.method} HTTP method in ${request.url}`,
           );

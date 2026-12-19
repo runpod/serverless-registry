@@ -3,6 +3,7 @@ import { InternalError } from "../errors";
 import { errorString } from "../utils";
 import z from "zod";
 import { GarbageCollectionMode, GarbageCollectionResult } from "./garbage-collector";
+import type { SharedDirectUploadBeginResponse } from "./shared-blob-store";
 
 const HOSTNAME_PATTERN = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 
@@ -190,6 +191,12 @@ export interface Registry {
     namespace: string,
     opts: { digest: string; size?: number },
   ): Promise<DirectUploadInfo | RegistryError>;
+
+  // starts a shared content-addressed direct upload (trusted builder only)
+  startSharedDirectUpload(
+    namespace: string,
+    opts: { digest: string; size: number },
+  ): Promise<SharedDirectUploadBeginResponse | RegistryError>;
 
   // cancels an upload
   cancelUpload(namespace: string, uploadId: UploadId): Promise<true | RegistryError>;
