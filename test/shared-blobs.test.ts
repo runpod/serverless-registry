@@ -141,6 +141,28 @@ async function callWorker(
 }
 
 describe("shared blobs", () => {
+  test("legacy finalize and cancel do not look up shared sessions", async () => {
+    const loadSession = vi.spyOn(SharedBlobStore.prototype, "loadSession");
+    try {
+      for (const method of ["PUT", "DELETE"]) {
+        const repo = `legacy-reads-${crypto.randomUUID()}`;
+        const begin = await callWorker(`/v2/${repo}/blobs/uploads/`, { method: "POST" });
+        expect(begin.status).toBe(202);
+        const location = begin.headers.get("Location")!;
+        const content = "legacy finalize bytes";
+        const digest = await getSHA256(content);
+        const result = await callWorker(method === "PUT" ? `${location}&digest=${digest}` : location, {
+          method,
+          ...(method === "PUT" ? { body: content, headers: { "Content-Length": String(content.length) } } : {}),
+        });
+        expect(result.status).toBe(method === "PUT" ? 201 : 204);
+      }
+      expect(loadSession).not.toHaveBeenCalled();
+    } finally {
+      loadSession.mockRestore();
+    }
+  });
+
   test("shared writes are disabled by default and reject shared-v1 explicitly", async () => {
     const body = "hello-disabled";
     const digest = await getSHA256(body);

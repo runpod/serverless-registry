@@ -1,4 +1,4 @@
-import { Router } from "itty-router";
+import { Router, IRequest } from "itty-router";
 import { BlobUnknownError, ManifestUnknownError } from "./v2-errors";
 import { InternalError, ServerError } from "./errors";
 import { errorString, jsonHeaders, wrap } from "./utils";
@@ -69,6 +69,14 @@ v2Router.get("/_maintenance/repositories", async (req, env: Env) => {
     { headers: jsonHeaders() },
   );
 });
+
+export function rejectInternalRepository(req: IRequest) {
+  if (isInternalNamespace(req.params.name)) return invalidInternalNamespaceResponse();
+  return undefined;
+}
+
+// Maintenance endpoints have a repository name after the internal route prefix.
+v2Router.all("/_maintenance/:name+/*", rejectInternalRepository);
 
 v2Router.get("/_maintenance/:name+/tags", async (req, env: Env) => {
   const requestedLimit = Number(req.query.limit ?? 1000);
@@ -159,6 +167,10 @@ v2Router.get("/_catalog", async (req, env: Env) => {
     },
   );
 });
+
+// Register after the catalog and maintenance endpoints so their internal names
+// are not mistaken for repository names. All repository routes below share it.
+v2Router.all("/:name+/*", rejectInternalRepository);
 
 v2Router.delete("/:name+/manifests/:reference", async (req, env: Env) => {
   const { last, limit } = req.query;
@@ -382,7 +394,6 @@ v2Router.get("/:name+/manifests/:reference", async (req, env: Env, context: Exec
 
 v2Router.put("/:name+/manifests/:reference", async (req, env: Env) => {
   const { name, reference } = req.params;
-  if (isInternalNamespace(name)) return invalidInternalNamespaceResponse();
   if (!req.headers.get("Content-Type")) {
     throw new ServerError("Content type not defined", 400);
   }
@@ -409,7 +420,6 @@ v2Router.put("/:name+/manifests/:reference", async (req, env: Env) => {
 
 v2Router.get("/:name+/blobs/:digest", async (req, env: Env, context: ExecutionContext) => {
   const { name, digest } = req.params;
-  if (isInternalNamespace(name)) return invalidInternalNamespaceResponse();
   const requested = req.headers.get("Range");
   const range = requested && SINGLE_RANGE.test(requested) ? requested : null;
   if (range) {
@@ -495,7 +505,6 @@ v2Router.get("/:name+/blobs/:digest", async (req, env: Env, context: ExecutionCo
 
 v2Router.delete("/:name+/blobs/uploads/:id", async (req, env: Env) => {
   const { name, id } = req.params;
-  if (isInternalNamespace(name)) return invalidInternalNamespaceResponse();
   const [res, err] = await wrap<true | RegistryError, Error>(env.REGISTRY_CLIENT.cancelUpload(name, id));
   if (err) {
     console.error("Error cancelling upload:", errorString(err));
@@ -512,7 +521,6 @@ v2Router.delete("/:name+/blobs/uploads/:id", async (req, env: Env) => {
 // this is the first thing that the client asks for in an upload
 v2Router.post("/:name+/blobs/uploads/", async (req, env: Env) => {
   const { name } = req.params;
-  if (isInternalNamespace(name)) return invalidInternalNamespaceResponse();
   const [uploadObject, err] = await wrap<UploadObject | RegistryError, Error>(env.REGISTRY_CLIENT.startUpload(name));
   if (err) {
     return new InternalError();
@@ -543,7 +551,6 @@ v2Router.post("/:name+/blobs/uploads/", async (req, env: Env) => {
 
 v2Router.post("/:name+/blobs/uploads/direct", async (req, env: Env) => {
   const { name } = req.params;
-  if (isInternalNamespace(name)) return invalidInternalNamespaceResponse();
   let payload: { storage?: unknown; digest?: unknown; size?: unknown } = {};
   try {
     payload = await req.json();
@@ -700,7 +707,6 @@ v2Router.patch("/:name+/blobs/uploads/:uuid", async (req, env: Env) => {
 
 v2Router.put("/:name+/blobs/uploads/:uuid", async (req, env: Env) => {
   const { name, uuid } = req.params;
-  if (isInternalNamespace(name)) return invalidInternalNamespaceResponse();
   const { digest } = req.query;
 
   const url = new URL(req.url);
@@ -737,7 +743,6 @@ v2Router.put("/:name+/blobs/uploads/:uuid", async (req, env: Env) => {
 
 v2Router.head("/:name+/blobs/:tag", async (req, env: Env) => {
   const { name, tag } = req.params;
-  if (isInternalNamespace(name)) return invalidInternalNamespaceResponse();
 
   const res = await layerObject(env.REGISTRY, `${name}/blobs/${tag}`);
   let layerExistsResponse: CheckLayerResponse | null = null;

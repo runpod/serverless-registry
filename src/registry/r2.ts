@@ -1222,28 +1222,31 @@ export class R2Registry implements Registry {
     const urlObject = new URL("https://r2-registry.com" + location);
     const stateHash = urlObject.searchParams.get("_stateHash");
 
-    const sharedSession = await this.sharedBlobs.loadSession(uploadId);
-    if (sharedSession) {
-      if (this.env.SHARED_BLOBS_ENABLED !== "true") {
-        return {
-          response: new Response(JSON.stringify({ message: "shared blob uploads are not enabled" }), {
-            status: 501,
-            headers: jsonHeaders(),
-          }),
-        };
-      }
-      if (!hasCapability(this.env.AUTH_PAYLOAD, "push")) {
-        return {
-          response: new Response(JSON.stringify({ message: "shared blob uploads require push capability" }), {
-            status: 403,
-            headers: jsonHeaders(),
-          }),
-        };
-      }
-      try {
-        return await this.sharedBlobs.finish(namespace, sharedSession, stateHash, expectedSha);
-      } catch (err) {
-        return wrapError("finishUpload.shared", err);
+    const hashedState = await getUploadState(namespace, uploadId, this.env, stateHash ?? undefined);
+    if (hashedState === null) {
+      const sharedSession = await this.sharedBlobs.loadSession(uploadId);
+      if (sharedSession) {
+        if (this.env.SHARED_BLOBS_ENABLED !== "true") {
+          return {
+            response: new Response(JSON.stringify({ message: "shared blob uploads are not enabled" }), {
+              status: 501,
+              headers: jsonHeaders(),
+            }),
+          };
+        }
+        if (!hasCapability(this.env.AUTH_PAYLOAD, "push")) {
+          return {
+            response: new Response(JSON.stringify({ message: "shared blob uploads require push capability" }), {
+              status: 403,
+              headers: jsonHeaders(),
+            }),
+          };
+        }
+        try {
+          return await this.sharedBlobs.finish(namespace, sharedSession, stateHash, expectedSha);
+        } catch (err) {
+          return wrapError("finishUpload.shared", err);
+        }
       }
     }
 
@@ -1251,7 +1254,6 @@ export class R2Registry implements Registry {
       return { response: new InternalError() };
     }
 
-    const hashedState = await getUploadState(namespace, uploadId, this.env, stateHash);
     if (hashedState instanceof RangeError) {
       return {
         response: hashedState,
@@ -1346,24 +1348,26 @@ export class R2Registry implements Registry {
   }
 
   async cancelUpload(name: string, uploadId: UploadId): Promise<true | RegistryError> {
-    const sharedSession = await this.sharedBlobs.loadSession(uploadId);
-    if (sharedSession) {
-      if (!hasCapability(this.env.AUTH_PAYLOAD, "push")) {
-        return {
-          response: new Response(JSON.stringify({ message: "shared blob uploads require push capability" }), {
-            status: 403,
-            headers: jsonHeaders(),
-          }),
-        };
-      }
-      try {
-        return await this.sharedBlobs.cancel(name, uploadId, sharedSession);
-      } catch (err) {
-        return wrapError("cancelUpload.shared", err);
+    const hashedState = await getUploadState(name, uploadId, this.env, undefined);
+    if (hashedState === null) {
+      const sharedSession = await this.sharedBlobs.loadSession(uploadId);
+      if (sharedSession) {
+        if (!hasCapability(this.env.AUTH_PAYLOAD, "push")) {
+          return {
+            response: new Response(JSON.stringify({ message: "shared blob uploads require push capability" }), {
+              status: 403,
+              headers: jsonHeaders(),
+            }),
+          };
+        }
+        try {
+          return await this.sharedBlobs.cancel(name, uploadId, sharedSession);
+        } catch (err) {
+          return wrapError("cancelUpload.shared", err);
+        }
       }
     }
 
-    const hashedState = await getUploadState(name, uploadId, this.env, undefined);
     if (hashedState instanceof RangeError) {
       return { response: new InternalError() };
     }

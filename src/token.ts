@@ -6,7 +6,7 @@ import {
   stripUsernamePasswordFromHeader,
   Authenticator,
 } from "./auth";
-import v2Router from "./router";
+import v2Router, { rejectInternalRepository } from "./router";
 
 export function importKeyFromBase64(key: string): string {
   // Decodes the base64 value and performs unicode normalization.
@@ -272,12 +272,15 @@ export class RegistryTokens implements Authenticator {
  * undefined when the matching route has no repository (or nothing matches).
  *
  * Walks v2Router's own route table with the same rules itty-router uses (method
- * or ALL, first match wins, regex against the raw pathname), so method, route
- * precedence and the greedy :name+ capture can't drift from real dispatch.
+ * or ALL, first endpoint match wins, regex against the raw pathname), so method,
+ * route precedence and the greedy :name+ capture can't drift from real dispatch.
+ * Namespace guards reject internal names but continue routing ordinary names;
+ * their broad captures do not identify the endpoint's repository.
  */
 const routedRepositoryName = (request: Request): string | undefined => {
   const { pathname } = new URL(request.url);
-  for (const [method, pattern] of v2Router.routes) {
+  for (const [method, pattern, handlers] of v2Router.routes) {
+    if (handlers.every((handler) => handler === rejectInternalRepository)) continue;
     if (method !== request.method && method !== "ALL") continue;
     const match = pathname.match(pattern);
     if (match) return match.groups?.name;
