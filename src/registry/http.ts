@@ -2,6 +2,7 @@ import { Env } from "../..";
 import { InternalError } from "../errors";
 import { errorString } from "../utils";
 import { GarbageCollectionMode, GarbageCollectionResult } from "./garbage-collector";
+import type { SharedDirectUploadBeginResponse } from "./shared-blob-store";
 import { assertRealmAllowed } from "./realm";
 import {
   CheckLayerResponse,
@@ -504,6 +505,10 @@ export class RegistryHTTPClient implements Registry {
   }
 
   startDirectUpload(_namespace: string): Promise<DirectUploadInfo | RegistryError> {
+    throw new Error("unimplemented");
+  }
+
+  startSharedDirectUpload(_namespace: string): Promise<SharedDirectUploadBeginResponse | RegistryError> {
     throw new Error("unimplemented");
   }
 

@@ -1,4 +1,4 @@
-import { getRegistryReference } from "./references";
+import { getCasV1TargetKey, getRegistryReference, isCasV1Object } from "./references";
 
 type Span = { start: number; end: number };
 
@@ -49,7 +49,13 @@ export async function layerObject(bucket: R2Bucket, key: string) {
   return resolveLayer(bucket, obj);
 }
 
-async function resolveLayer(bucket: R2Bucket, obj: R2Object) {
+async function resolveLayer(bucket: R2Bucket, obj: R2Object): Promise<R2Object | null> {
+  if (isCasV1Object(obj)) {
+    const casKey = getCasV1TargetKey(obj);
+    if (!casKey) return null;
+    const target = await bucket.head(casKey);
+    return target && isCasV1Object(target) ? target : null;
+  }
   const reference = await getRegistryReference(bucket, obj);
   return reference ? (await bucket.head(reference)) ?? obj : obj;
 }
@@ -64,7 +70,10 @@ export async function readBlob(bucket: R2Bucket, key: string, digest: string, re
     if (!(error instanceof Error && error.message.includes("(10039)"))) throw error;
   }
   const obj = result ? await resolveLayer(bucket, result) : await layerObject(bucket, key);
-  if (!obj) return null;
+  if (!obj) {
+    await result?.body.cancel();
+    return null;
+  }
   const { size } = obj;
   const range = parseRange(requested, size);
   const headers = new Headers({ "Accept-Ranges": "bytes", "Docker-Content-Digest": digest });

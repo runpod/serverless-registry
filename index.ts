@@ -8,6 +8,8 @@ import v2Router from "./src/router";
 import { authenticationMethodFromEnv } from "./src/authentication-method";
 import { Registry } from "./src/registry/registry";
 import { R2Registry } from "./src/registry/r2";
+import type { RegistryAuthProtocolTokenPayload } from "./src/auth";
+import type { R2S3Client } from "./src/registry/r2-s3";
 
 // A full compatibility mode means that the r2 registry will try its best to
 // help the client on the layer push. See how we let the client push layers with chunked uploads for more information.
@@ -30,6 +32,9 @@ export interface Env {
   R2_PRESIGN_ACCOUNT_ID?: string;
   R2_PRESIGN_ENDPOINT?: string;
   GC_MINIMUM_OBJECT_AGE_MS?: string;
+  SHARED_BLOBS_ENABLED?: string;
+  AUTH_PAYLOAD?: RegistryAuthProtocolTokenPayload | null;
+  R2_S3_CLIENT?: R2S3Client;
 }
 
 const router = Router();
@@ -58,10 +63,14 @@ export default {
       return new AuthErrorResponse(request);
     }
 
-    env.REGISTRY_CLIENT = new R2Registry(env);
+    const reqEnv: Env = {
+      ...env,
+      AUTH_PAYLOAD: credentials.payload,
+    };
+    reqEnv.REGISTRY_CLIENT = new R2Registry(reqEnv);
     try {
       // Dispatch the request to the appropriate route
-      const res = await router.handle(request, env, context);
+      const res = await router.handle(request, reqEnv, context);
       return res;
     } catch (err) {
       if (err instanceof Response) {
